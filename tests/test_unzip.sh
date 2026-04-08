@@ -51,4 +51,51 @@ assert_cmd_fail "no-arg unzip fails" "$EMZ" unzip
 it "multiple archive args errors out"
 assert_cmd_fail "two-arg unzip fails" "$EMZ" unzip tree.zip tree.7z
 
+# ---------- -o into a non-empty dir is refused without -f ----------
+# regression guard for the silent-overwrite bug: pointing -o at an
+# existing populated directory used to merge new files on top of the
+# existing tree, clobbering anything that collided.
+
+it "-o into a non-empty dir is refused without -f"
+mkdir -p populated
+printf 'stale\n' > populated/alpha.txt
+printf 'unrelated\n' > populated/keep.txt
+assert_cmd_fail "non-empty -o without -f fails" \
+    "$EMZ" unzip -o populated tree.zip
+
+it "the refusal does not touch existing files"
+actual=$(cat populated/alpha.txt)
+assert_eq "$actual" "stale" "alpha.txt unchanged"
+actual=$(cat populated/keep.txt)
+assert_eq "$actual" "unrelated" "keep.txt unchanged"
+
+it "the refusal mentions -f"
+err=$("$EMZ" unzip -o populated tree.zip 2>&1 1>/dev/null || true)
+assert_contains "$err" "-f"
+
+it "-f replaces a non-empty -o directory in full"
+emz_quiet unzip -f -o populated tree.zip
+assert_file_exists populated/tree/a/alpha.txt
+# the old non-collision file (keep.txt) should be GONE — -f means
+# "replace the directory", not "merge on top".
+assert_file_missing populated/keep.txt
+
+it "-o into an empty existing dir is allowed without -f"
+mkdir -p emptydest
+emz_quiet unzip -o emptydest tree.zip
+assert_file_exists emptydest/tree/a/alpha.txt
+
+it "-o into a brand new dir is allowed without -f"
+emz_quiet unzip -o newdest tree.zip
+assert_file_exists newdest/tree/a/alpha.txt
+
+it "--here merges into a non-empty cwd without complaint"
+# -C/--here is the explicit "merge here" gesture and is not guarded.
+mkdir merge-here
+cp tree.zip merge-here/
+printf 'cwd file\n' > merge-here/preexisting.txt
+( cd merge-here && "$EMZ" unzip --here tree.zip >/dev/null 2>&1 )
+assert_file_exists merge-here/tree/a/alpha.txt
+assert_file_exists merge-here/preexisting.txt
+
 test_summary

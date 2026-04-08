@@ -4,7 +4,7 @@
 #
 # usage:
 #   emz zip   [--7zip] [--max] [--enc] [-o OUTPUT] [-f] FILE [FILE...]
-#   emz unzip [-o DIR] [-C] ARCHIVE
+#   emz unzip [-o DIR] [-C] [-f] ARCHIVE
 #   emz help  [zip|unzip]
 #
 # modes:
@@ -124,6 +124,8 @@ unique_path() {
 # remove a path using trash(1); we deliberately don't call rm.
 # note: `trash` (the homebrew CLI) does NOT support a -- end-of-options
 # marker, so we guard against leading-dash paths by prefixing with ./.
+# if trash itself fails (TCC denial, locked file, network volume, ...)
+# we surface a clean emz error rather than letting `set -e` exit silently.
 safe_remove() {
     local p=$1
     command -v trash >/dev/null 2>&1 \
@@ -131,7 +133,8 @@ safe_remove() {
     case $p in
         -*) p="./$p" ;;
     esac
-    trash "$p"
+    trash "$p" || die "could not move to trash: $p
+       (trash printed its reason above, if any)"
 }
 
 # best-effort cleanup of a half-written output file. used when 7zz aborts
@@ -392,6 +395,7 @@ make_7z() {
 cmd_unzip() {
     local output=""
     local here=0
+    local force=0
     local -a archives=()
 
     while [ $# -gt 0 ]; do
@@ -400,6 +404,7 @@ cmd_unzip() {
                 [ $# -ge 2 ] || die "$1 requires an argument"
                 output=$2; shift 2 ;;
             -C|--here)          here=1; shift ;;
+            -f|--force)         force=1; shift ;;
             -h|--help)          usage unzip; return 0 ;;
             --)
                 shift
@@ -417,10 +422,17 @@ cmd_unzip() {
     local archive=${archives[0]}
     [ -f "$archive" ] || die "no such file: $archive"
 
-    # destination derivation
+    # destination derivation. user_dest=1 means the user pointed at a
+    # specific path with -o; we then have to guard against silently
+    # merging into / overwriting an existing populated directory.
+    # (-C/--here is the explicit "merge into cwd" gesture and is left
+    # unguarded; the auto-derived path always uses unique_path so it's
+    # guaranteed fresh.)
     local dest
+    local user_dest=0
     if [ -n "$output" ]; then
         dest=$output
+        user_dest=1
     elif [ "$here" -eq 1 ]; then
         dest=.
     else
@@ -436,6 +448,25 @@ cmd_unzip() {
         esac
         [ -n "$base" ] || base=extracted
         dest=$(unique_path "$base")
+    fi
+
+    # safety: a user-supplied -o destination that already contains files
+    # would silently overwrite collisions (and the tar / 7zz code paths
+    # below both happily clobber). refuse unless -f is passed; with -f,
+    # trash the old directory first so the replace is total and the
+    # original is recoverable from ~/.Trash.
+    if [ "$user_dest" -eq 1 ] && [ -e "$dest" ]; then
+        if [ ! -d "$dest" ]; then
+            die "destination exists and is not a directory: $dest"
+        fi
+        if [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; then
+            if [ "$force" -eq 1 ]; then
+                safe_remove "$dest"
+            else
+                die "refusing to extract into non-empty directory: $dest
+       pass -f (or --force) to replace it — the old directory is moved to the trash, not deleted"
+            fi
+        fi
     fi
 
     if [ "$dest" != "." ]; then
@@ -459,7 +490,11 @@ cmd_unzip() {
             ;;
         *)
             find_sevenzip
-            # -aoa : overwrite all without asking (we own the fresh dest).
+            # -aoa : overwrite all without asking. safe here because the
+            # caller has already guaranteed $dest is fresh: it was either
+            # auto-derived via unique_path, supplied via -C (explicit
+            # "merge into cwd"), or supplied via -o and shown to be empty
+            # — or scrubbed via safe_remove when -f was passed.
             # 7zz prompts for a password on its own when it hits encrypted
             # headers. note: we considered -spe ("eliminate duplication of
             # the root folder") to flatten proj.zip→proj/proj/stuff
@@ -508,13 +543,17 @@ EOF
             ;;
         unzip)
             cat <<EOF
-usage: $PROG unzip [-o DIR] [-C] ARCHIVE
+usage: $PROG unzip [-o DIR] [-C] [-f] ARCHIVE
 
   extracts any archive format 7zz supports (.zip, .7z, .rar, .tar, ...).
   encrypted archives prompt for a password automatically.
 
   -o DIR       extract into DIR (created if missing).
   -C, --here   extract into the current directory.
+  -f, --force  when -o DIR points at an existing non-empty directory,
+               replace it. the old directory is moved to the trash
+               (via 'trash(1)'), not rm'd, so it's recoverable. without
+               -f, emz refuses to extract on top of a populated -o DIR.
 
   by default, files are extracted into a new directory named after the
   archive (with a -1/-2/... suffix if that name already exists).
@@ -526,7 +565,7 @@ $PROG — easy mac zip: a friendly wrapper around 7zz
 
 usage:
   $PROG zip   [--7zip] [--max] [--enc] [-o OUTPUT] [-f] FILE [FILE...]
-  $PROG unzip [-o DIR] [-C] ARCHIVE
+  $PROG unzip [-o DIR] [-C] [-f] ARCHIVE
   $PROG help  [zip|unzip]
 
 try '$PROG help zip' or '$PROG help unzip' for details.
