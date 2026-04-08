@@ -387,8 +387,7 @@ cmd_unzip() {
     local archive=${archives[0]}
     [ -f "$archive" ] || die "no such file: $archive"
 
-    find_sevenzip
-
+    # destination derivation
     local dest
     if [ -n "$output" ]; then
         dest=$output
@@ -400,7 +399,7 @@ cmd_unzip() {
         case $base in
             *.tar.gz|*.tar.bz2|*.tar.xz|*.tar.zst)
                 base=${base%.*}; base=${base%.*} ;;
-            *.tgz|*.tbz2|*.txz|*.tzst)
+            *.tgz|*.tbz2|*.txz|*.tzst|*.tar)
                 base=${base%.*} ;;
             *.*)
                 base=${base%.*} ;;
@@ -413,16 +412,36 @@ cmd_unzip() {
         mkdir -p -- "$dest"
     fi
 
-    # -aoa : overwrite all without asking (we own the fresh dest dir).
-    # 7zz prompts for a password on its own when it hits encrypted headers.
-    # note: we considered -spe ("eliminate duplication of the root folder")
-    # to flatten proj.zip→proj/proj/stuff layouts, but testing showed it's
-    # a no-op whenever -o is used, so we accept the one-level nesting as a
-    # predictable quirk. pass --here to extract directly into the cwd.
-    "$SEVENZIP" x \
-        -aoa \
-        -o"$dest" \
-        -- "$archive"
+    # dispatch by format. tar-family archives need to unwrap two layers
+    # in one shot (compressor + tar), and `7zz x` only peels one layer —
+    # it would leave you with `dest/foo.tar` to extract again. system
+    # `tar` (bsdtar on macOS) auto-detects gz/bz2/xz/zst and unwraps the
+    # whole thing in a single call. for everything else, hand off to 7zz,
+    # which auto-detects from file magic and supports an enormous list:
+    # 7z, zip, rar/rar5, iso, dmg, cab, msi, rpm, ar/deb, wim, cpio,
+    # arj, lzh, vhd/vhdx/vdi/vmdk/qcow2, apfs/hfs/ntfs/ext/fat/squashfs,
+    # gz/bz2/xz/zstd/lzma single-file streams, and more.
+    local lc
+    lc=$(printf '%s' "$archive" | tr '[:upper:]' '[:lower:]')
+    case $lc in
+        *.tar|*.tar.gz|*.tar.bz2|*.tar.xz|*.tar.zst|*.tgz|*.tbz2|*.txz|*.tzst)
+            tar -xf "$archive" -C "$dest"
+            ;;
+        *)
+            find_sevenzip
+            # -aoa : overwrite all without asking (we own the fresh dest).
+            # 7zz prompts for a password on its own when it hits encrypted
+            # headers. note: we considered -spe ("eliminate duplication of
+            # the root folder") to flatten proj.zip→proj/proj/stuff
+            # layouts, but testing showed it's a no-op whenever -o is
+            # used, so we accept the one-level nesting as a predictable
+            # quirk. pass --here to extract directly into the cwd.
+            "$SEVENZIP" x \
+                -aoa \
+                -o"$dest" \
+                -- "$archive"
+            ;;
+    esac
 
     note "extracted: $archive -> $dest"
 }
