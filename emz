@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+#
+# emz — easy mac zip: a friendly wrapper around 7zz (and system zip)
+#
+# usage:
+#   emz zip   [--7zip] [--max] [--enc] [-o OUTPUT] [-f] FILE [FILE...]
+#   emz unzip [-o DIR] [-C] ARCHIVE
+#   emz help  [zip|unzip]
+#
+# modes:
+#   emz zip FILE              standard DEFLATE .zip at -mx=5. opens in
+#                             macOS Finder / Archive Utility, `unzip`,
+#                             everything.
+#
+#   emz zip --max FILE        ultra-DEFLATE .zip (mx=9, fb=258, pass=15).
+#                             still a plain .zip — still opens in Archive
+#                             Utility — just squeezes harder than the
+#                             default -mx=5.
+#
+#   emz zip --7zip FILE       .7z with LZMA2. aliases: --7z, --7zz.
+#                             NOT openable by macOS Archive Utility —
+#                             use `emz unzip`, 7zz, or Keka.
+#
+#   emz zip --7zip --max FILE LZMA2 ultra with the largest dictionary your
+#                             RAM will support (capped at 1536 MiB, 7zz's
+#                             hard compressor limit). absolute-max ratio.
+#
+#   emz zip --enc FILE        .zip with AES-256 encryption. 7zz itself
+#                             prompts for the password and asks for
+#                             verification, so the password never touches
+#                             a shell variable or the process arglist.
+#                             NOT openable by macOS Archive Utility.
+#
+#   emz zip --7zip --enc FILE encrypted .7z (AES-256, file names also
+#                             encrypted via -mhe=on).
+#
+#   --7zip, --max, and --enc may be combined freely.
+#
+#   emz unzip ARCHIVE         extracts any format 7zz understands (.zip,
+#                             .7z, .rar, .tar, .gz, .xz, ...). encrypted
+#                             archives prompt for a password automatically.
+
+set -euo pipefail
+
+PROG=$(basename -- "$0")
+
+# ---------- small helpers ----------
+
+die()  { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+note() { printf '%s: %s\n'        "$PROG" "$*" >&2; }
+
+# locate a 7-zip binary; prefer 7zz (official), fall back to 7z / 7za (p7zip).
+# if nothing is found, offer to `brew install sevenzip` interactively; if brew
+# isn't on PATH either, print a clear message telling the user what to do and
+# exit.
+SEVENZIP=""
+find_sevenzip() {
+    [ -z "$SEVENZIP" ] || return 0
+
+    local c
+    for c in 7zz 7z 7za; do
+        if command -v "$c" >/dev/null 2>&1; then
+            SEVENZIP=$c
+            return 0
+        fi
+    done
+
+    # nothing found — check for brew
+    if ! command -v brew >/dev/null 2>&1; then
+        printf '%s: error: 7zz is not installed and homebrew is not on PATH.\n' "$PROG" >&2
+        printf '       install 7zz and make sure it is available on your PATH,\n' >&2
+        printf '       for example via: https://formulae.brew.sh/formula/sevenzip\n' >&2
+        exit 1
+    fi
+
+    # brew is available — prompt the user
+    printf '%s: 7zz is not installed.\n' "$PROG" >&2
+    printf '%s: install it now with '\''brew install sevenzip'\''? [y/N] ' "$PROG" >&2
+
+    local answer=""
+    # read from /dev/tty so prompts work even when stdin is redirected
+    if [ -r /dev/tty ]; then
+        IFS= read -r answer </dev/tty || answer=""
+    else
+        IFS= read -r answer || answer=""
+    fi
+
+    case $answer in
+        y|Y|yes|Yes|YES)
+            note "running: brew install sevenzip"
+            if ! brew install sevenzip; then
+                die "'brew install sevenzip' failed"
+            fi
+            if command -v 7zz >/dev/null 2>&1; then
+                SEVENZIP=7zz
+                return 0
+            fi
+            die "brew install finished but 7zz is still not on PATH"
+            ;;
+        *)
+            die "cannot proceed without 7zz"
+            ;;
+    esac
+}
+
+# basename wrapper (POSIX basename already strips trailing slashes)
+clean_basename() {
+    basename -- "$1"
+}
+
+# pick a unique path: if BASE exists, try BASE-1, BASE-2, ...
+unique_path() {
+    local base=$1
+    if [ ! -e "$base" ]; then
+        printf '%s\n' "$base"
+        return
+    fi
+    local i=1
+    while [ -e "${base}-${i}" ]; do i=$((i + 1)); done
+    printf '%s\n' "${base}-${i}"
+}
+
+# remove a path using trash(1); we deliberately don't call rm.
+# note: `trash` (the homebrew CLI) does NOT support a -- end-of-options
+# marker, so we guard against leading-dash paths by prefixing with ./.
+safe_remove() {
+    local p=$1
+    command -v trash >/dev/null 2>&1 \
+        || die "'trash' not found (brew install trash), or remove '$p' manually"
+    case $p in
+        -*) p="./$p" ;;
+    esac
+    trash "$p"
+}
+
+# compute the LZMA2 dictionary size for --max based on installed RAM.
+# at -mx=9, LZMA2 peak compression memory is roughly 11× dict size; we
+# budget 75% of installed RAM for that and cap at 1536 MiB, which is the
+# hard compressor limit documented by 7-zip (the decoder supports up to
+# ~4 GiB but the encoder does not).
+calc_max_dict_mb() {
+    local total_mb budget_mb dict_mb
+    total_mb=$(( $(sysctl -n hw.memsize) / 1024 / 1024 ))
+    budget_mb=$(( total_mb * 75 / 100 ))
+    dict_mb=$(( budget_mb / 11 ))
+    if [ "$dict_mb" -gt 1536 ]; then dict_mb=1536; fi
+    if [ "$dict_mb" -lt 16 ];   then dict_mb=16;   fi
+    printf '%d\n' "$dict_mb"
+}
+
+# ---------- zip subcommand ----------
+
+cmd_zip() {
+    local use_7z=0
+    local max=0
+    local encrypt=0
+    local output=""
+    local force=0
+    local -a inputs=()
+
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --7zip|--7z|--7zz)  use_7z=1; shift ;;
+            --max)              max=1; shift ;;
+            --enc|--encrypt)    encrypt=1; shift ;;
+            -o|--output)
+                [ $# -ge 2 ] || die "$1 requires an argument"
+                output=$2; shift 2 ;;
+            -f|--force)         force=1; shift ;;
+            -h|--help)          usage zip; return 0 ;;
+            --)
+                shift
+                while [ $# -gt 0 ]; do inputs+=("$1"); shift; done
+                break ;;
+            -*)                 die "unknown option: $1" ;;
+            *)                  inputs+=("$1"); shift ;;
+        esac
+    done
+
+    if [ "${#inputs[@]}" -lt 1 ]; then
+        die "zip: need at least one FILE (see '$PROG help zip')"
+    fi
+
+    # pre-flight: verify every input actually exists AND is readable.
+    # a bare `[ -e ]` check lets 7zz run and then emit a buried WARNING if
+    # (e.g.) a directory exists but we can't enumerate it — which is the
+    # common macOS case where TCC denies the terminal access to protected
+    # folders (CloudStorage, Dropbox, Desktop, Documents, Downloads, ...).
+    # we'd rather fail fast with a clear error than hand 7zz a doomed job.
+    local f
+    for f in "${inputs[@]}"; do
+        if [ ! -e "$f" ]; then
+            die "no such file or directory: $f"
+        fi
+        if [ -d "$f" ]; then
+            # enumerating the directory needs both read and execute on it.
+            # this catches POSIX perm denials (errno=13 / EACCES) AND
+            # macOS TCC denials (errno=1 / EPERM).
+            if ! ls -- "$f" >/dev/null 2>&1; then
+                die "cannot read directory: $f
+       permission denied, or your terminal is sandboxed out of this path.
+       on macOS, protected folders (CloudStorage, Dropbox, Desktop,
+       Documents, Downloads, ...) require Full Disk Access for your
+       terminal in System Settings → Privacy & Security."
+            fi
+        elif [ -f "$f" ]; then
+            # open the file in a subshell so the fd auto-closes on exit.
+            # -r alone isn't enough: it only checks POSIX mode bits and
+            # will happily return true for TCC-blocked files.
+            if ! ( exec 3<"$f" ) 2>/dev/null; then
+                die "cannot read file: $f
+       permission denied, or your terminal is sandboxed out of this path."
+            fi
+        fi
+        # symlinks, sockets, fifos, devices etc. fall through to 7zz.
+    done
+
+    # derive an output filename when the user didn't pass one
+    if [ -z "$output" ]; then
+        if [ "${#inputs[@]}" -ne 1 ]; then
+            die "multiple inputs require -o OUTPUT"
+        fi
+        local base
+        base=$(clean_basename "${inputs[0]}")
+        if [ "$use_7z" -eq 1 ]; then
+            output="${base}.7z"
+        else
+            output="${base}.zip"
+        fi
+    fi
+
+    if [ -e "$output" ]; then
+        if [ "$force" -eq 1 ]; then
+            safe_remove "$output"
+        else
+            die "refusing to overwrite existing file: $output
+       pass -f (or --force) to replace it — the old file is moved to the trash, not deleted"
+        fi
+    fi
+
+    if [ "$use_7z" -eq 1 ]; then
+        make_7z  "$output" "$max" "$encrypt" "${inputs[@]}"
+    else
+        make_zip "$output" "$max" "$encrypt" "${inputs[@]}"
+    fi
+}
+
+# make_zip OUTPUT MAX ENC FILE...
+#
+# produces a .zip. always DEFLATE (so the output stays openable by macOS
+# Archive Utility / `unzip` / everything). -mx=5 by default; MAX cranks
+# DEFLATE up to its hard limits; ENC adds AES-256.
+#
+# we use 7zz (rather than the system `zip`) across every format so that
+# CLI semantics — argument parsing, `--` handling, progress output — stay
+# consistent.
+make_zip() {
+    find_sevenzip
+    local out=$1 max=$2 enc=$3
+    shift 3
+
+    local -a args=(a -tzip -mm=Deflate -mmt=on)
+
+    if [ "$max" -eq 1 ]; then
+        # DEFLATE cranked to the algorithm's hard ceiling:
+        #   -mx=9      ultra preset
+        #   -mfb=258   max fast bytes / word size (DEFLATE hard limit)
+        #   -mpass=15  max passes (DEFLATE hard limit)
+        # still a plain DEFLATE zip — Archive Utility opens it fine.
+        args+=(-mx=9 -mfb=258 -mpass=15)
+    else
+        args+=(-mx=5)
+    fi
+
+    if [ "$enc" -eq 1 ]; then
+        # security note:
+        #   bare -p makes 7zz prompt interactively on /dev/tty and ask for
+        #   verification. the password is never stored in a shell variable
+        #   and never appears in the process arglist, which is the most
+        #   secure way to hand a password to 7zz from a wrapper.
+        args+=(-mem=AES256 -p)
+    fi
+
+    if [ "$max" -eq 1 ]; then
+        note "creating max-compression .zip (DEFLATE ultra)"
+        note "  mx=9  fb=258  pass=15  threads=auto"
+    fi
+    if [ "$enc" -eq 1 ]; then
+        note "AES-256 encryption — 7zz will prompt for a password"
+    fi
+
+    "$SEVENZIP" "${args[@]}" -- "$out" "$@"
+
+    if [ "$enc" -eq 1 ]; then
+        note "created: $out  (AES-256 encrypted zip)"
+        note "note: macOS Archive Utility cannot open AES-encrypted zips;"
+        note "      use '$PROG unzip', 7zz, Keka, or WinZip to extract."
+    else
+        note "created: $out"
+    fi
+}
+
+# make_7z OUTPUT MAX ENC FILE...
+#
+# produces a .7z with LZMA2. -mx=5 by default; MAX turns on the LZMA2
+# "ultra" knobs plus the biggest dictionary our RAM budget allows; ENC
+# adds AES-256 with filename encryption (-mhe=on).
+#
+# NOTE: macOS Archive Utility cannot open .7z at all, encrypted or not.
+# use `emz unzip`, 7zz, or Keka.
+make_7z() {
+    find_sevenzip
+    local out=$1 max=$2 enc=$3
+    shift 3
+
+    local dict_mb=""
+    local -a args=(a -t7z -m0=lzma2 -mmt=on)
+
+    if [ "$max" -eq 1 ]; then
+        dict_mb=$(calc_max_dict_mb)
+        # LZMA2 tuned for absolute maximum ratio:
+        #   -mx=9         ultra preset
+        #   -myx=9        max analysis level (harder filter/match choices)
+        #   -md=${N}m     largest dictionary our RAM budget allows, up to 1536m
+        #   -mfb=273      max fast bytes / word size (LZMA2 hard limit)
+        #   -mmc=1000     deeper match-finder cycles
+        #   -ms=on        solid mode (huge win with a big dictionary)
+        #   -mqs=on       sort files by extension inside solid blocks
+        args+=(-mx=9 -myx=9 -md="${dict_mb}m" -mfb=273 -mmc=1000 -ms=on -mqs=on)
+    else
+        args+=(-mx=5)
+    fi
+
+    if [ "$enc" -eq 1 ]; then
+        # -p triggers an interactive prompt with verification (see make_zip).
+        # -mhe=on also encrypts file names — almost always what you want
+        # on a .7z, and the main reason to use 7z encryption over zip AES.
+        args+=(-mhe=on -p)
+    fi
+
+    if [ "$max" -eq 1 ]; then
+        note "creating max-compression .7z (LZMA2 ultra)"
+        note "  dict=${dict_mb}M  fb=273  mc=1000  solid=on  qs=on  threads=auto"
+    fi
+    if [ "$enc" -eq 1 ]; then
+        note "AES-256 encryption — 7zz will prompt for a password"
+    fi
+
+    "$SEVENZIP" "${args[@]}" -- "$out" "$@"
+
+    if [ "$enc" -eq 1 ]; then
+        note "created: $out  (AES-256 encrypted 7z, file names encrypted)"
+    else
+        note "created: $out"
+    fi
+    note "note: macOS Archive Utility cannot open .7z archives;"
+    note "      use '$PROG unzip', 7zz, or Keka to extract."
+}
+
+# ---------- unzip subcommand ----------
+
+cmd_unzip() {
+    local output=""
+    local here=0
+    local -a archives=()
+
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -o|--output)
+                [ $# -ge 2 ] || die "$1 requires an argument"
+                output=$2; shift 2 ;;
+            -C|--here)          here=1; shift ;;
+            -h|--help)          usage unzip; return 0 ;;
+            --)
+                shift
+                while [ $# -gt 0 ]; do archives+=("$1"); shift; done
+                break ;;
+            -*)                 die "unknown option: $1" ;;
+            *)                  archives+=("$1"); shift ;;
+        esac
+    done
+
+    if [ "${#archives[@]}" -ne 1 ]; then
+        die "unzip: need exactly one ARCHIVE (see '$PROG help unzip')"
+    fi
+
+    local archive=${archives[0]}
+    [ -f "$archive" ] || die "no such file: $archive"
+
+    find_sevenzip
+
+    local dest
+    if [ -n "$output" ]; then
+        dest=$output
+    elif [ "$here" -eq 1 ]; then
+        dest=.
+    else
+        local base
+        base=$(clean_basename "$archive")
+        case $base in
+            *.tar.gz|*.tar.bz2|*.tar.xz|*.tar.zst)
+                base=${base%.*}; base=${base%.*} ;;
+            *.tgz|*.tbz2|*.txz|*.tzst)
+                base=${base%.*} ;;
+            *.*)
+                base=${base%.*} ;;
+        esac
+        [ -n "$base" ] || base=extracted
+        dest=$(unique_path "$base")
+    fi
+
+    if [ "$dest" != "." ]; then
+        mkdir -p -- "$dest"
+    fi
+
+    # -aoa : overwrite all without asking (we own the fresh dest dir).
+    # 7zz prompts for a password on its own when it hits encrypted headers.
+    # note: we considered -spe ("eliminate duplication of the root folder")
+    # to flatten proj.zip→proj/proj/stuff layouts, but testing showed it's
+    # a no-op whenever -o is used, so we accept the one-level nesting as a
+    # predictable quirk. pass --here to extract directly into the cwd.
+    "$SEVENZIP" x \
+        -aoa \
+        -o"$dest" \
+        -- "$archive"
+
+    note "extracted: $archive -> $dest"
+}
+
+# ---------- usage / dispatch ----------
+
+usage() {
+    local topic=${1:-}
+    case $topic in
+        zip)
+            cat <<EOF
+usage: $PROG zip [--7zip] [--max] [--enc] [-o OUTPUT] [-f] FILE [FILE...]
+
+  (default)    .zip DEFLATE, fully compatible with macOS Archive Utility.
+  --7zip       .7z LZMA2 format (aliases: --7z, --7zz).
+               NOT openable by macOS Archive Utility.
+  --max        maximum compression within the chosen format.
+               without --7zip: DEFLATE ultra (mx=9, fb=258, pass=15) —
+                               still opens in Archive Utility.
+               with    --7zip: LZMA2 ultra, biggest-dict-RAM-allows.
+  --enc        AES-256 encryption. 7zz prompts for the password itself.
+               without --7zip: encrypted .zip (NOT openable by Archive
+                               Utility; use Keka, 7zz, WinZip).
+               with    --7zip: encrypted .7z including file names.
+  -o OUTPUT    explicit output filename (required for more than one input).
+  -f, --force  replace an existing output file. the old file is moved to
+               the trash (via 'trash(1)'), not rm'd, so it's recoverable.
+               without -f, emz refuses to overwrite and exits with an error.
+
+  --7zip, --max, and --enc may be combined freely, e.g.
+      $PROG zip --7zip --max --enc secret.dir
+  produces a maximum-compression encrypted .7z.
+EOF
+            ;;
+        unzip)
+            cat <<EOF
+usage: $PROG unzip [-o DIR] [-C] ARCHIVE
+
+  extracts any archive format 7zz supports (.zip, .7z, .rar, .tar, ...).
+  encrypted archives prompt for a password automatically.
+
+  -o DIR       extract into DIR (created if missing).
+  -C, --here   extract into the current directory.
+
+  by default, files are extracted into a new directory named after the
+  archive (with a -1/-2/... suffix if that name already exists).
+EOF
+            ;;
+        *)
+            cat <<EOF
+$PROG — easy mac zip: a friendly wrapper around 7zz
+
+usage:
+  $PROG zip   [--7zip] [--max] [--enc] [-o OUTPUT] [-f] FILE [FILE...]
+  $PROG unzip [-o DIR] [-C] ARCHIVE
+  $PROG help  [zip|unzip]
+
+try '$PROG help zip' or '$PROG help unzip' for details.
+EOF
+            ;;
+    esac
+}
+
+main() {
+    [ $# -ge 1 ] || { usage; exit 1; }
+    local sub=$1; shift
+    case $sub in
+        zip)            cmd_zip   "$@" ;;
+        unzip)          cmd_unzip "$@" ;;
+        help|-h|--help) usage "${1:-}" ;;
+        *)              die "unknown subcommand: $sub (try '$PROG help')" ;;
+    esac
+}
+
+main "$@"
