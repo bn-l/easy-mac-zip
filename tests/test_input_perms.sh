@@ -81,6 +81,44 @@ rc=0
 assert_ne "$rc" "0" "mixed batch must fail"
 assert_file_missing mixed.zip
 
+# ---------- nested unreadable file inside an otherwise-OK directory ----
+# the top-level preflight only checks the input root; an unreadable file
+# deeper in the tree slips through and reaches 7zz, which emits a "Scan
+# WARNING" and exits non-zero. emz must scrub the partial archive so we
+# don't violate the "no archive on bad input" contract.
+
+it "nested unreadable file: emz exits non-zero"
+mkdir -p nest/sub
+printf 'topreadable\n' > nest/ok.txt
+printf 'inner secret\n' > nest/sub/secret.txt
+chmod 000 nest/sub/secret.txt
+assert_cmd_fail "nested perm-denied fails" "$EMZ" zip nest
+
+it "nested unreadable file: no partial archive is left behind"
+assert_file_missing nest.zip
+
+it "nested unreadable file: emz error mentions 7zz failure"
+err=$("$EMZ" zip nest 2>&1 1>/dev/null || true)
+assert_contains "$err" "7zz failed"
+
+# restore for cleanup
+chmod 600 nest/sub/secret.txt
+
+# ---------- nested unreadable subdirectory inside an OK directory -----
+
+it "nested unreadable subdir: emz exits non-zero"
+mkdir -p nest2/sub
+printf 'a\n' > nest2/ok.txt
+printf 'b\n' > nest2/sub/inner.txt
+chmod 000 nest2/sub
+assert_cmd_fail "nested perm-denied subdir fails" "$EMZ" zip nest2
+
+it "nested unreadable subdir: no partial archive is left behind"
+assert_file_missing nest2.zip
+
+# restore for cleanup
+chmod 700 nest2/sub
+
 # ---------- existing 'no such file' path still works ----------
 
 it "nonexistent path still reports 'no such file or directory'"

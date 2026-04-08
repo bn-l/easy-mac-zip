@@ -134,6 +134,20 @@ safe_remove() {
     trash "$p"
 }
 
+# best-effort cleanup of a half-written output file. used when 7zz aborts
+# mid-archive: we don't want to leave a partial / corrupt artefact behind,
+# but we're already on the error path, so any failure here is silent —
+# the user will see the original 7zz failure regardless.
+cleanup_partial() {
+    local p=$1
+    [ -e "$p" ] || return 0
+    command -v trash >/dev/null 2>&1 || return 0
+    case $p in
+        -*) p="./$p" ;;
+    esac
+    trash "$p" >/dev/null 2>&1 || true
+}
+
 # compute the LZMA2 dictionary size for --max based on installed RAM.
 # at -mx=9, LZMA2 peak compression memory is roughly 11× dict size; we
 # budget 75% of installed RAM for that and cap at 1536 MiB, which is the
@@ -290,7 +304,16 @@ make_zip() {
         note "AES-256 encryption — 7zz will prompt for a password"
     fi
 
-    "$SEVENZIP" "${args[@]}" -- "$out" "$@"
+    # invoke 7zz, but trap any non-zero exit so we can scrub the partial
+    # output. without this, a Permission-Denied scan warning on a nested
+    # file leaves a half-populated archive on disk that violates emz's
+    # "no archive on bad input" contract (see test_input_perms.sh).
+    local rc=0
+    "$SEVENZIP" "${args[@]}" -- "$out" "$@" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cleanup_partial "$out"
+        die "7zz failed while creating '$out' (exit $rc; see warnings above)"
+    fi
 
     if [ "$enc" -eq 1 ]; then
         note "created: $out  (AES-256 encrypted zip)"
@@ -347,7 +370,13 @@ make_7z() {
         note "AES-256 encryption — 7zz will prompt for a password"
     fi
 
-    "$SEVENZIP" "${args[@]}" -- "$out" "$@"
+    # see make_zip for the rationale on this trap-and-clean wrapper.
+    local rc=0
+    "$SEVENZIP" "${args[@]}" -- "$out" "$@" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cleanup_partial "$out"
+        die "7zz failed while creating '$out' (exit $rc; see warnings above)"
+    fi
 
     if [ "$enc" -eq 1 ]; then
         note "created: $out  (AES-256 encrypted 7z, file names encrypted)"
