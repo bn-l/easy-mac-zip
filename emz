@@ -43,6 +43,7 @@
 set -euo pipefail
 
 PROG=$(basename -- "$0")
+VERSION="0.1.0"
 
 # ---------- small helpers ----------
 
@@ -509,10 +510,11 @@ main() {
     [ $# -ge 1 ] || { usage; exit 1; }
     local sub=$1; shift
     case $sub in
-        zip)            cmd_zip   "$@" ;;
-        unzip)          cmd_unzip "$@" ;;
-        help|-h|--help) usage "${1:-}" ;;
-        *)              die "unknown subcommand: $sub (try '$PROG help')" ;;
+        zip)                    cmd_zip   "$@" ;;
+        unzip)                  cmd_unzip "$@" ;;
+        help|-h|--help)         usage "${1:-}" ;;
+        version|-v|--version)   printf '%s %s\n' "$PROG" "$VERSION" ;;
+        *)                      die "unknown subcommand: $sub (try '$PROG help')" ;;
     esac
 }
 
